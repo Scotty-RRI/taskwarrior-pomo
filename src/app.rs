@@ -133,6 +133,13 @@ pub enum Mode {
   Projects,
   Timesheet,
   Calendar,
+  Pomo,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PomoPhase {
+  Work,
+  Break,
 }
 
 pub struct TaskwarriorTui {
@@ -188,6 +195,11 @@ pub struct TaskwarriorTui {
   pub timesheet_data: String,
   pub timesheet_scroll: u16,
   pub timesheet_line_count: u16,
+  pub pomo_phase: PomoPhase,
+  pub pomo_running: bool,
+  pub pomo_remaining: Duration,
+  pub pomo_last_tick: Option<Instant>,
+  pub pomo_sessions_completed: u32,
 }
 
 impl TaskwarriorTui {
@@ -260,6 +272,11 @@ impl TaskwarriorTui {
       task_report_info_show: c.uda_task_report_info_show,
       task_info_location_override: None,
       task_info_location_override_width: None,
+      pomo_phase: PomoPhase::Work,
+      pomo_running: false,
+      pomo_remaining: Duration::from_secs(c.uda_pomo_work_minutes.max(1) * 60),
+      pomo_last_tick: None,
+      pomo_sessions_completed: 0,
       config: c,
       task_report_table: TaskReportTable::new(&data, report, &task_exe)?,
       calendar_year: Local::now().year(),
@@ -387,6 +404,7 @@ impl TaskwarriorTui {
           }
           Event::Tick => {
             debug!("Tick event");
+            self.pomo_tick();
             self.update(false).await?;
           }
           Event::Closed => {
@@ -492,17 +510,24 @@ impl TaskwarriorTui {
       Mode::Projects => self.draw_projects(f, main_layout),
       Mode::Timesheet => self.draw_timesheet(f, main_layout),
       Mode::Calendar => self.draw_calendar(f, main_layout),
+      Mode::Pomo => self.draw_pomo(f, main_layout),
     }
   }
 
   fn draw_tabs(&self, f: &mut Frame, layout: Rect) {
-    let titles: Vec<&str> = vec!["Tasks", "Projects", "Timesheet", "Calendar"];
-    let tab_names: Vec<_> = titles.into_iter().map(Line::from).collect();
+    let tab_names: Vec<Line> = vec![
+      Line::from("Tasks"),
+      Line::from("Projects"),
+      Line::from("Timesheet"),
+      Line::from("Calendar"),
+      Line::from(Span::styled("Pomo", Style::default().fg(Color::Red).add_modifier(Modifier::BOLD))),
+    ];
     let selected_tab = match self.mode {
       Mode::Tasks(_) => 0,
       Mode::Projects => 1,
       Mode::Timesheet => 2,
       Mode::Calendar => 3,
+      Mode::Pomo => 4,
     };
     let navbar_block = Block::default().style(self.config.uda_style_navbar);
     let context = Line::from(vec![
@@ -672,6 +697,88 @@ impl TaskwarriorTui {
       .start_on_monday(self.config.weekstart);
     c.title_background_color = self.config.uda_style_calendar_title.bg.unwrap_or(Color::Reset);
     f.render_widget(c, layout);
+  }
+
+  fn pomo_phase_total(&self) -> Duration {
+    match self.pomo_phase {
+      PomoPhase::Work => Duration::from_secs(self.config.uda_pomo_work_minutes.max(1) * 60),
+      PomoPhase::Break => Duration::from_secs(self.config.uda_pomo_break_minutes.max(1) * 60),
+    }
+  }
+
+  fn pomo_advance_phase(&mut self) {
+    match self.pomo_phase {
+      PomoPhase::Work => {
+        self.pomo_sessions_completed += 1;
+        self.pomo_phase = PomoPhase::Break;
+      }
+      PomoPhase::Break => {
+        self.pomo_phase = PomoPhase::Work;
+      }
+    }
+    self.pomo_remaining = self.pomo_phase_total();
+    self.pomo_last_tick = Some(Instant::now());
+  }
+
+  pub fn pomo_tick(&mut self) {
+    if !self.pomo_running {
+      return;
+    }
+    let now = Instant::now();
+    let elapsed = self.pomo_last_tick.map(|t| now.duration_since(t)).unwrap_or_default();
+    self.pomo_last_tick = Some(now);
+    if elapsed >= self.pomo_remaining {
+      self.pomo_advance_phase();
+    } else {
+      self.pomo_remaining -= elapsed;
+    }
+  }
+
+  pub fn draw_pomo(&mut self, f: &mut Frame, rect: Rect) {
+    let (phase_label, phase_color) = match self.pomo_phase {
+      PomoPhase::Work => ("Work", Color::Red),
+      PomoPhase::Break => ("Break", Color::Green),
+    };
+    let status_label = if self.pomo_running { "Running" } else { "Paused" };
+
+    let outer = Block::default()
+      .borders(Borders::ALL)
+      .border_type(BorderType::Rounded)
+      .title(Span::styled(
+        format!(" Pomodoro — {phase_label} ({status_label}) "),
+        Style::default().fg(phase_color).add_modifier(Modifier::BOLD),
+      ));
+    let area = centered_rect(60, 40, rect);
+    let inner = outer.inner(area);
+    f.render_widget(Clear, area);
+    f.render_widget(outer, area);
+
+    let chunks = Layout::default()
+      .direction(Direction::Vertical)
+      .constraints([Constraint::Length(3), Constraint::Length(1), Constraint::Length(1), Constraint::Min(1)])
+      .split(inner);
+
+    let remaining_secs = self.pomo_remaining.as_secs();
+    let time_text = format!("{:02}:{:02}", remaining_secs / 60, remaining_secs % 60);
+    let timer = Paragraph::new(Text::from(time_text))
+      .alignment(Alignment::Center)
+      .style(Style::default().fg(phase_color).add_modifier(Modifier::BOLD));
+    f.render_widget(timer, chunks[0]);
+
+    let total = self.pomo_phase_total();
+    let ratio = if total.as_secs_f64() == 0.0 {
+      0.0
+    } else {
+      1.0 - (self.pomo_remaining.as_secs_f64() / total.as_secs_f64()).clamp(0.0, 1.0)
+    };
+    let gauge = Gauge::default().gauge_style(Style::default().fg(phase_color)).ratio(ratio).label("");
+    f.render_widget(gauge, chunks[1]);
+
+    let sessions = Paragraph::new(Text::from(format!("Pomodoros completed: {}", self.pomo_sessions_completed))).alignment(Alignment::Center);
+    f.render_widget(sessions, chunks[2]);
+
+    let help = Paragraph::new(Text::from("space: start/pause    r: reset    s: skip phase")).alignment(Alignment::Center);
+    f.render_widget(help, chunks[3]);
   }
 
   fn task_info_location(&mut self, width: u16) -> TaskInfoLocation {
@@ -3073,9 +3180,7 @@ impl TaskwarriorTui {
         if input == self.keyconfig.quit || input == KeyCode::Ctrl('c') {
           self.should_quit = true;
         } else if input == self.keyconfig.next_tab {
-          if self.config.uda_change_focus_rotate {
-            self.mode = Mode::Tasks(Action::Report);
-          }
+          self.mode = Mode::Pomo;
         } else if input == self.keyconfig.previous_tab {
           self.mode = Mode::Timesheet;
         } else if input == KeyCode::Up || input == self.keyconfig.up {
@@ -3110,6 +3215,31 @@ impl TaskwarriorTui {
               self.calendar_year -= 10;
             }
           }
+        }
+      }
+      Mode::Pomo => {
+        if input == self.keyconfig.quit || input == KeyCode::Ctrl('c') {
+          self.should_quit = true;
+        } else if input == self.keyconfig.next_tab {
+          if self.config.uda_change_focus_rotate {
+            self.mode = Mode::Tasks(Action::Report);
+          }
+        } else if input == self.keyconfig.previous_tab {
+          self.mode = Mode::Calendar;
+        } else if input == KeyCode::Char(' ') {
+          if self.pomo_running {
+            self.pomo_running = false;
+          } else {
+            self.pomo_running = true;
+            self.pomo_last_tick = Some(Instant::now());
+          }
+        } else if input == KeyCode::Char('r') {
+          self.pomo_running = false;
+          self.pomo_phase = PomoPhase::Work;
+          self.pomo_remaining = self.pomo_phase_total();
+          self.pomo_last_tick = None;
+        } else if input == KeyCode::Char('s') {
+          self.pomo_advance_phase();
         }
       }
     }

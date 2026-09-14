@@ -18,13 +18,16 @@ pub trait Pane {
     match app.mode {
       Mode::Tasks(_) => {
         if app.config.uda_change_focus_rotate {
-          app.mode = Mode::Calendar;
+          app.mode = Mode::Pomo;
         }
       }
       Mode::Projects => app.mode = Mode::Tasks(Action::Report),
       Mode::Timesheet => app.mode = Mode::Projects,
       Mode::Calendar => {
         app.mode = Mode::Timesheet;
+      }
+      Mode::Pomo => {
+        app.mode = Mode::Calendar;
       }
     }
   }
@@ -34,6 +37,9 @@ pub trait Pane {
       Mode::Projects => app.mode = Mode::Timesheet,
       Mode::Timesheet => app.mode = Mode::Calendar,
       Mode::Calendar => {
+        app.mode = Mode::Pomo;
+      }
+      Mode::Pomo => {
         if app.config.uda_change_focus_rotate {
           app.mode = Mode::Tasks(Action::Report);
         }
