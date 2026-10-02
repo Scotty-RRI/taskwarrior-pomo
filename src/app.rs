@@ -25,9 +25,12 @@ use ratatui::{
   backend::{Backend, CrosstermBackend},
   layout::{Alignment, Constraint, Direction, Layout, Margin, Position, Rect},
   style::{Color, Modifier, Style},
-  symbols::bar::FULL,
+  symbols::{Marker, bar::FULL},
   text::{Line, Span, Text},
-  widgets::{Block, BorderType, Borders, Clear, Gauge, LineGauge, List, ListItem, Paragraph, Tabs, Wrap},
+  widgets::{
+    Block, BorderType, Borders, Clear, Gauge, LineGauge, List, ListItem, Paragraph, Tabs, Wrap,
+    canvas::{Canvas, Line as CanvasLine},
+  },
 };
 use regex::Regex;
 use rustyline::{At, Editor, Word, history::SearchDirection as HistoryDirection, line_buffer::LineBuffer};
@@ -200,6 +203,7 @@ pub struct TaskwarriorTui {
   pub pomo_remaining: Duration,
   pub pomo_last_tick: Option<Instant>,
   pub pomo_sessions_completed: u32,
+  pub pomo_flow_field: crate::flow_field::FlowField,
 }
 
 impl TaskwarriorTui {
@@ -277,6 +281,9 @@ impl TaskwarriorTui {
       pomo_remaining: Duration::from_secs(c.uda_pomo_work_minutes.max(1) * 60),
       pomo_last_tick: None,
       pomo_sessions_completed: 0,
+      pomo_flow_field: crate::flow_field::FlowField::new(
+        SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0),
+      ),
       config: c,
       task_report_table: TaskReportTable::new(&data, report, &task_exe)?,
       calendar_year: Local::now().year(),
@@ -718,6 +725,9 @@ impl TaskwarriorTui {
     }
     self.pomo_remaining = self.pomo_phase_total();
     self.pomo_last_tick = Some(Instant::now());
+    if self.config.uda_pomo_sound {
+      crate::sound::play_phase_chime();
+    }
   }
 
   pub fn pomo_tick(&mut self) {
@@ -727,6 +737,7 @@ impl TaskwarriorTui {
     let now = Instant::now();
     let elapsed = self.pomo_last_tick.map(|t| now.duration_since(t)).unwrap_or_default();
     self.pomo_last_tick = Some(now);
+    self.pomo_flow_field.tick(elapsed.as_secs_f64());
     if elapsed >= self.pomo_remaining {
       self.pomo_advance_phase();
     } else {
@@ -755,7 +766,13 @@ impl TaskwarriorTui {
 
     let chunks = Layout::default()
       .direction(Direction::Vertical)
-      .constraints([Constraint::Length(3), Constraint::Length(1), Constraint::Length(1), Constraint::Min(1)])
+      .constraints([
+        Constraint::Length(3),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(3),
+      ])
       .split(inner);
 
     let remaining_secs = self.pomo_remaining.as_secs();
@@ -779,6 +796,30 @@ impl TaskwarriorTui {
 
     let help = Paragraph::new(Text::from("space: start/pause    r: reset    s: skip phase")).alignment(Alignment::Center);
     f.render_widget(help, chunks[3]);
+
+    let base_rgb = match self.pomo_phase {
+      PomoPhase::Work => (229, 62, 62),
+      PomoPhase::Break => (72, 187, 120),
+    };
+    let tiers = 6;
+    let tier_segments = self.pomo_flow_field.render_segments(tiers);
+    let (x_bounds, y_bounds) = self.pomo_flow_field.bounds();
+    let flow = Canvas::default()
+      .marker(Marker::Braille)
+      .x_bounds(x_bounds)
+      .y_bounds(y_bounds)
+      .paint(move |ctx| {
+        for (tier, segments) in tier_segments.iter().enumerate() {
+          if segments.is_empty() {
+            continue;
+          }
+          let color = crate::flow_field::tier_color(base_rgb, tier, tiers);
+          for ((x1, y1), (x2, y2)) in segments {
+            ctx.draw(&CanvasLine::new(*x1, *y1, *x2, *y2, color));
+          }
+        }
+      });
+    f.render_widget(flow, chunks[4]);
   }
 
   fn task_info_location(&mut self, width: u16) -> TaskInfoLocation {
