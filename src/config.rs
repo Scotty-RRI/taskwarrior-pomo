@@ -92,6 +92,7 @@ pub struct Config {
   pub uda_tick_rate: u64,
   pub uda_pomo_work_minutes: u64,
   pub uda_pomo_break_minutes: u64,
+  pub uda_pomo_sound: bool,
   pub uda_auto_insert_double_quotes_on_add: bool,
   pub uda_auto_insert_double_quotes_on_annotate: bool,
   pub uda_auto_insert_double_quotes_on_log: bool,
@@ -176,6 +177,7 @@ impl Config {
     let uda_tick_rate = Self::get_uda_tick_rate(data);
     let uda_pomo_work_minutes = Self::get_uda_pomo_work_minutes(data);
     let uda_pomo_break_minutes = Self::get_uda_pomo_break_minutes(data);
+    let uda_pomo_sound = Self::get_uda_pomo_sound(data);
     let uda_change_focus_rotate = Self::get_uda_change_focus_rotate(data);
     let uda_auto_insert_double_quotes_on_add = Self::get_uda_auto_insert_double_quotes_on_add(data);
     let uda_auto_insert_double_quotes_on_annotate = Self::get_uda_auto_insert_double_quotes_on_annotate(data);
@@ -262,6 +264,7 @@ impl Config {
       uda_tick_rate,
       uda_pomo_work_minutes,
       uda_pomo_break_minutes,
+      uda_pomo_sound,
       uda_change_focus_rotate,
       uda_auto_insert_double_quotes_on_add,
       uda_auto_insert_double_quotes_on_annotate,
@@ -683,6 +686,13 @@ impl Config {
       .unwrap_or_default()
       .parse::<u64>()
       .unwrap_or(5)
+  }
+
+  fn get_uda_pomo_sound(data: &str) -> bool {
+    Self::get_config("uda.taskwarrior-tui.pomo.sound", data)
+      .unwrap_or_default()
+      .get_bool()
+      .unwrap_or(true)
   }
 
   fn get_uda_task_detail_prefetch(data: &str) -> usize {
