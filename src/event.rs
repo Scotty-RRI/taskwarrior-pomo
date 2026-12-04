@@ -1,6 +1,6 @@
 use crossterm::event::{
   KeyCode::{BackTab, Backspace, Char, Delete, Down, End, Enter, Esc, F, Home, Insert, Left, Null, PageDown, PageUp, Right, Tab, Up},
-  KeyEvent, KeyModifiers, MouseEventKind,
+  KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
 };
 use futures::StreamExt;
 use log::{Level, LevelFilter, debug, error, info, log_enabled, trace, warn};
@@ -81,7 +81,8 @@ impl EventLoop {
               maybe_event = event => {
                   if let Some(Ok(event)) = maybe_event {
                       match event {
-                          crossterm::event::Event::Key(key) => {
+                          // Windows also reports key releases; ignore them so each keypress is handled once.
+                          crossterm::event::Event::Key(key) if key.kind != KeyEventKind::Release => {
                               let key = match key.code {
                                   Backspace => {
                                       match key.modifiers {

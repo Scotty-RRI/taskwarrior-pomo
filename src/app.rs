@@ -202,6 +202,17 @@ pub struct TaskwarriorTui {
   pub pomo_sessions_completed: u32,
 }
 
+/// Splits a configured command line and expands a leading `~` in the program path.
+/// Expansion happens after splitting because Windows home directories contain
+/// backslashes, which `shlex` would otherwise treat as escape characters.
+fn split_command(line: &str) -> Option<Vec<String>> {
+  let mut cmd = shlex::split(line)?;
+  if let Some(program) = cmd.first_mut() {
+    *program = shellexpand::tilde(program.as_str()).into_owned();
+  }
+  Some(cmd)
+}
+
 impl TaskwarriorTui {
   pub async fn new(report: &str, init_event_loop: bool) -> Result<Self> {
     let task_exe = std::env::var("TASKWARRIOR_TUI_TASKWARRIOR_CLI").unwrap_or_else(|_| "task".to_string());
@@ -2476,12 +2487,11 @@ impl TaskwarriorTui {
     if shell.is_empty() {
       return;
     }
-    let shell = shellexpand::tilde(&shell).into_owned();
     let period = self.config.uda_background_process_period;
     std::thread::spawn(move || {
       loop {
         std::thread::sleep(Duration::from_secs(period as u64));
-        match shlex::split(&shell) {
+        match split_command(&shell) {
           Some(cmd) => {
             let mut command = std::process::Command::new(&cmd[0]);
             for s in cmd.iter().skip(1) {
@@ -2519,8 +2529,7 @@ impl TaskwarriorTui {
       task_uuids.iter().map(ToString::to_string).collect::<Vec<String>>().join(" ")
     );
 
-    let shell = shellexpand::tilde(&shell).into_owned();
-    let r = match shlex::split(&shell) {
+    let r = match split_command(&shell) {
       Some(cmd) => {
         let mut command = std::process::Command::new(&cmd[0]);
         for i in cmd.iter().skip(1) {
@@ -4658,6 +4667,12 @@ mod tests {
   use ratatui::{backend::TestBackend, buffer::Buffer};
 
   use super::*;
+
+  #[test]
+  fn test_split_command_expands_tilde_after_splitting() {
+    let cmd = split_command("~/script.sh 'a b'").unwrap();
+    assert_eq!(cmd, vec![shellexpand::tilde("~/script.sh").into_owned(), "a b".to_string()]);
+  }
 
   fn get_taskdata_path() -> PathBuf {
     let taskdata_env_var = std::env::var("TASKDATA").expect("TASKDATA environment variable not set.");
