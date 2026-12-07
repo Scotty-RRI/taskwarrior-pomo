@@ -154,6 +154,8 @@ pub struct TaskwarriorTui {
   pub command: LineBuffer,
   pub filter: LineBuffer,
   pub modify: LineBuffer,
+  /// Byte offset where the selection in the modify line started, if any.
+  pub modify_anchor: Option<usize>,
   pub tasks: Vec<Task>,
   pub all_tasks: Vec<Task>,
   pub task_details: HashMap<Uuid, String>,
@@ -279,6 +281,7 @@ impl TaskwarriorTui {
       command: LineBuffer::with_capacity(MAX_LINE),
       filter: LineBuffer::with_capacity(MAX_LINE),
       modify: LineBuffer::with_capacity(MAX_LINE),
+      modify_anchor: None,
       mode: Mode::Tasks(Action::Report),
       previous_mode: None,
       task_report_height: 0,
@@ -461,6 +464,9 @@ impl TaskwarriorTui {
       }
       Mode::Tasks(Action::Modify) => {
         self.command_history.reset();
+        if let Some(range) = selection_range(&self.modify, self.modify_anchor.take()) {
+          self.modify.delete_range(range, &mut self.changes);
+        }
         Self::insert_text(&mut self.modify, text, &mut self.changes);
         self.update_input_for_completion();
       }
@@ -1078,6 +1084,7 @@ impl TaskwarriorTui {
           self.error.clone(),
           ghost.as_deref(),
         );
+        self.highlight_modify_selection(f, rects[1], position);
       }
       Action::Annotate => {
         if self.config.uda_auto_insert_double_quotes_on_annotate && self.command.is_empty() {
@@ -1567,6 +1574,25 @@ impl TaskwarriorTui {
       Paragraph::new(Text::from(rendered_text)).scroll(scroll)
     };
     f.render_widget(p, rects[1]);
+  }
+
+  /// Reverses the selected cells of the modify line drawn by `draw_command` in `rect`.
+  fn highlight_modify_selection(&self, f: &mut Frame, rect: Rect, cursor_column: usize) {
+    let Some(range) = selection_range(&self.modify, self.modify_anchor) else {
+      return;
+    };
+    let column = |end: usize| utils::display_control_chars(&self.modify.as_str()[..end]).width();
+    let scroll = (cursor_column + 2).saturating_sub(rect.width as usize);
+    let area = f.area();
+    for x in column(range.start)..column(range.end) {
+      let Some(x) = x.checked_sub(scroll).filter(|x| *x < rect.width as usize) else {
+        continue;
+      };
+      let position = Position::new(rect.x + x as u16, rect.y + 1);
+      if area.contains(position) {
+        f.buffer_mut()[position].modifier.insert(Modifier::REVERSED);
+      }
+    }
   }
 
   fn draw_task_details(&mut self, f: &mut Frame, rect: Rect) {
@@ -3793,6 +3819,10 @@ impl TaskwarriorTui {
           }
         }
         Action::Modify => match input {
+          _ if handle_selection(&mut self.modify, &mut self.modify_anchor, input, &mut self.changes) => {
+            self.command_history.reset();
+            self.update_input_for_completion();
+          }
           KeyCode::Esc => {
             if self.show_completion_pane {
               self.show_completion_pane = false;
@@ -4630,6 +4660,53 @@ impl TaskwarriorTui {
   }
 }
 
+/// Returns the selected byte range between `anchor` and the cursor, if it is not empty.
+fn selection_range(linebuffer: &LineBuffer, anchor: Option<usize>) -> Option<std::ops::Range<usize>> {
+  let anchor = anchor?;
+  let pos = linebuffer.pos();
+  (anchor != pos).then(|| anchor.min(pos)..anchor.max(pos))
+}
+
+/// Handles the part of a key press that concerns the selection. Ctrl+Shift+arrows
+/// extend it, every other key drops it, and deleting or typing removes the
+/// selected text. Returns `true` if the key needs no further handling.
+fn handle_selection(linebuffer: &mut LineBuffer, anchor: &mut Option<usize>, input: KeyCode, changes: &mut utils::Changeset) -> bool {
+  let previous = anchor.take();
+  match input {
+    KeyCode::CtrlShiftLeft => {
+      *anchor = previous.or(Some(linebuffer.pos()));
+      handle_movement(linebuffer, KeyCode::CtrlLeft, changes);
+      true
+    }
+    KeyCode::CtrlShiftRight => {
+      *anchor = previous.or(Some(linebuffer.pos()));
+      handle_movement(linebuffer, KeyCode::CtrlRight, changes);
+      true
+    }
+    KeyCode::Backspace
+    | KeyCode::Delete
+    | KeyCode::CtrlBackspace
+    | KeyCode::CtrlDelete
+    | KeyCode::AltBackspace
+    | KeyCode::AltDelete
+    | KeyCode::Ctrl('h' | 'd' | 'w') => match selection_range(linebuffer, previous) {
+      Some(range) => {
+        linebuffer.delete_range(range, changes);
+        true
+      }
+      None => false,
+    },
+    KeyCode::Char(c) if c != '\n' => {
+      // Remove the selection, then let the normal handling insert the character.
+      if let Some(range) = selection_range(linebuffer, previous) {
+        linebuffer.delete_range(range, changes);
+      }
+      false
+    }
+    _ => false,
+  }
+}
+
 pub fn handle_movement(linebuffer: &mut LineBuffer, input: KeyCode, changes: &mut utils::Changeset) {
   match input {
     KeyCode::Ctrl('f') | KeyCode::Right => {
@@ -4662,10 +4739,10 @@ pub fn handle_movement(linebuffer: &mut LineBuffer, input: KeyCode, changes: &mu
     KeyCode::Alt('d') | KeyCode::AltDelete | KeyCode::CtrlDelete => {
       linebuffer.delete_word(At::AfterEnd, Word::Emacs, 1, changes);
     }
-    KeyCode::Alt('f') => {
+    KeyCode::Alt('f') | KeyCode::CtrlRight => {
       linebuffer.move_to_next_word(At::AfterEnd, Word::Emacs, 1);
     }
-    KeyCode::Alt('b') => {
+    KeyCode::Alt('b') | KeyCode::CtrlLeft => {
       linebuffer.move_to_prev_word(Word::Emacs, 1);
     }
     KeyCode::Alt('t') => {
@@ -4713,6 +4790,36 @@ mod tests {
   fn test_split_command_expands_tilde_after_splitting() {
     let cmd = split_command("~/script.sh 'a b'").unwrap();
     assert_eq!(cmd, vec![shellexpand::tilde("~/script.sh").into_owned(), "a b".to_string()]);
+  }
+
+  #[test]
+  fn test_word_wise_selection() {
+    let mut changes = utils::Changeset::default();
+    let mut line = LineBuffer::with_capacity(MAX_LINE);
+    let mut anchor = None;
+    line.update("one two three", 13, &mut changes);
+
+    assert!(handle_selection(&mut line, &mut anchor, KeyCode::CtrlShiftLeft, &mut changes));
+    assert!(handle_selection(&mut line, &mut anchor, KeyCode::CtrlShiftLeft, &mut changes));
+    assert_eq!(selection_range(&line, anchor), Some(4..13));
+    assert!(handle_selection(&mut line, &mut anchor, KeyCode::CtrlShiftRight, &mut changes));
+    assert_eq!(selection_range(&line, anchor), Some(7..13));
+
+    // Typing replaces the selection.
+    assert!(!handle_selection(&mut line, &mut anchor, KeyCode::Char('!'), &mut changes));
+    handle_movement(&mut line, KeyCode::Char('!'), &mut changes);
+    assert_eq!(line.as_str(), "one two!");
+    assert_eq!(anchor, None);
+
+    // Deleting removes only the selection.
+    handle_selection(&mut line, &mut anchor, KeyCode::CtrlShiftLeft, &mut changes);
+    assert!(handle_selection(&mut line, &mut anchor, KeyCode::Backspace, &mut changes));
+    assert_eq!(line.as_str(), "one ");
+
+    // Moving without shift drops the selection.
+    handle_selection(&mut line, &mut anchor, KeyCode::CtrlShiftLeft, &mut changes);
+    assert!(!handle_selection(&mut line, &mut anchor, KeyCode::CtrlLeft, &mut changes));
+    assert_eq!(anchor, None);
   }
 
   fn get_taskdata_path() -> PathBuf {

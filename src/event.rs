@@ -24,6 +24,10 @@ pub enum KeyCode {
   CtrlDelete,
   AltBackspace,
   AltDelete,
+  CtrlLeft,
+  CtrlRight,
+  CtrlShiftLeft,
+  CtrlShiftRight,
   Backspace,
   Left,
   Right,
@@ -99,8 +103,20 @@ impl EventLoop {
                                       }
                                   },
                                   Enter => KeyCode::Char('\n'),
-                                  Left => KeyCode::Left,
-                                  Right => KeyCode::Right,
+                                  Left => {
+                                      match key.modifiers {
+                                          KeyModifiers::CONTROL => KeyCode::CtrlLeft,
+                                          m if m == KeyModifiers::CONTROL | KeyModifiers::SHIFT => KeyCode::CtrlShiftLeft,
+                                          _ => KeyCode::Left,
+                                      }
+                                  },
+                                  Right => {
+                                      match key.modifiers {
+                                          KeyModifiers::CONTROL => KeyCode::CtrlRight,
+                                          m if m == KeyModifiers::CONTROL | KeyModifiers::SHIFT => KeyCode::CtrlShiftRight,
+                                          _ => KeyCode::Right,
+                                      }
+                                  },
                                   Up => KeyCode::Up,
                                   Down => KeyCode::Down,
                                   Home => KeyCode::Home,
